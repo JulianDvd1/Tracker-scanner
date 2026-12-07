@@ -1,9 +1,6 @@
 name: Dropi Master Scanner (Cloud Tracker)
 
 on:
-  schedule:
-    # Cada 2 horas en punto (12:00, 14:00, 16:00, 18:00, 20:00... Hora Colombia)
-    - cron: '0 1-23/2 * * *'
   workflow_dispatch:
     inputs:
       pages:
@@ -34,6 +31,7 @@ jobs:
   scan_shards:
     name: Shard ${{ matrix.shard }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 105
     strategy:
       fail-fast: false
       matrix:
@@ -45,7 +43,7 @@ jobs:
             os: windows-latest
             token_index: 2
           - shard: 2
-            os: macos-latest
+            os: ubuntu-24.04
             token_index: 3
           - shard: 3
             os: ubuntu-22.04
