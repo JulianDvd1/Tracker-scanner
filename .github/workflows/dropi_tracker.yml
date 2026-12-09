@@ -31,7 +31,7 @@ jobs:
   scan_shards:
     name: Shard ${{ matrix.shard }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 105
+    timeout-minutes: 165
     strategy:
       fail-fast: false
       matrix:
