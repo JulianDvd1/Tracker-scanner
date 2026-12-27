@@ -18,9 +18,19 @@ session.headers.update({
 
 
 def api_get(url, **kwargs):
-    response = session.get(url, timeout=60, **kwargs)
-    response.raise_for_status()
-    return response
+    for attempt in range(1, 7):
+        try:
+            response = session.get(url, timeout=60, **kwargs)
+            response.raise_for_status()
+            return response
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout, requests.exceptions.HTTPError) as error:
+            if isinstance(error, requests.exceptions.HTTPError) and error.response is not None and error.response.status_code not in (429, 500, 502, 503, 504):
+                raise
+            if attempt == 6:
+                raise
+            delay = min(60, 2 ** attempt)
+            print(f"Error temporal consultando GitHub; reintento {attempt}/6 en {delay}s", flush=True)
+            time.sleep(delay)
 
 
 def main():
