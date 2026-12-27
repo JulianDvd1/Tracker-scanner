@@ -201,7 +201,7 @@ def trigger_scanner(token: str = Query(..., description="Token de seguridad para
         data = {
             "ref": "main",
             "inputs": {
-                "pages": "1250"
+                "pages": "1730"
             }
         }
         resp = requests.post(GITHUB_WORKFLOW_URL, headers=headers, json=data, timeout=15)
@@ -210,7 +210,7 @@ def trigger_scanner(token: str = Query(..., description="Token de seguridad para
             now_col = datetime.datetime.now(colombia_tz).strftime("%Y-%m-%d %I:%M:%S %p")
             return {
                 "status": "success",
-                "message": "🚀 Barrido de 1.250 páginas iniciado en GitHub Actions exitosamente.",
+                "message": "🚀 Barrido de 1.730 páginas iniciado en GitHub Actions exitosamente.",
                 "colombia_time": now_col
             }
         else:

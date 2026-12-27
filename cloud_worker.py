@@ -6,6 +6,8 @@ import sqlite3
 import random
 import argparse
 from typing import List, Dict, Any, Optional, Tuple
+from email.utils import parsedate_to_datetime
+from datetime import datetime, timezone
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
@@ -393,11 +395,34 @@ def create_http_session() -> requests.Session:
     session.mount("http://", adapter)
     return session
 
+def retry_delay(response, attempt):
+    """Respect Dropi's Retry-After, with conservative backoff when absent."""
+    value = response.headers.get("Retry-After", "")
+    try:
+        delay = float(value)
+    except ValueError:
+        try:
+            date = parsedate_to_datetime(value)
+            delay = (date - datetime.now(timezone.utc)).total_seconds()
+        except (ValueError, TypeError, OverflowError):
+            delay = 0
+    return max(90.0 * (2 ** (attempt - 1)), delay) + random.uniform(0, 5)
+
+
+def pause_after_success(session):
+    time.sleep(getattr(session, "dropi_interval", 12.0))
+
+
+def slow_down(session):
+    session.dropi_interval = min(120.0, getattr(session, "dropi_interval", 12.0) * 1.5)
+    print(f" [DROPI] Ritmo reducido: {session.dropi_interval:.1f}s entre solicitudes.", flush=True)
+
+
 def fetch_page_direct(
     session: requests.Session,
     page: int,
     token: str,
-    max_retries: int = 2
+    max_retries: int = 4
 ) -> Tuple[List[Dict[str, Any]], bool]:
     start_data = (page - 1) * PAGE_SIZE
     payload = {
@@ -424,15 +449,14 @@ def fetch_page_direct(
             elapsed = time.time() - t0
 
             if r.status_code == 200:
-                # Marcapasos estricto de seguridad:
-                # 6.2s de enfriamiento garantizado entre peticiones para no saturar la IP/token
-                time.sleep(6.2)
+                # Espaciar solicitudes y reducir el ritmo si Dropi responde 429.
+                pause_after_success(session)
 
                 try:
                     data = r.json()
                 except Exception as je:
                     print(f" [ERROR JSON Pág {page}] {je}", flush=True)
-                    return [], False
+                    raise RuntimeError(f"JSON inválido en página {page}") from je
 
                 if isinstance(data, dict) and data.get("isSuccess"):
                     objs = data.get("objects", [])
@@ -440,18 +464,20 @@ def fetch_page_direct(
                 else:
                     msg = data.get("message") if isinstance(data, dict) else "Formato inesperado"
                     print(f" [DROPI RESPUESTA NO EXITOSA Pág {page}] {msg}", flush=True)
-                    return [], False
+                    raise RuntimeError(f"Respuesta fallida en página {page}: {msg}")
 
             elif r.status_code == 429:
                 was_429 = True
-                print(f" [429 Rate-Limit Pág {page}] Pausando 90.0s para resetear ventana de Dropi...", flush=True)
-                time.sleep(90.0)
+                slow_down(session)
+                if attempt < max_retries:
+                    delay = retry_delay(r, attempt)
+                    print(f" [429 Pág {page}] Esperando {delay:.1f}s antes de reintentar ({attempt}/{max_retries})", flush=True)
+                    time.sleep(delay)
                 continue
 
             elif r.status_code == 401:
                 print(f" [401 No Autorizado Pág {page}] Token inválido o rechazo de cabecera: {r.text[:200]}", flush=True)
-                time.sleep(3.0)
-                return [], False
+                raise RuntimeError(f"Token rechazado en página {page} (HTTP 401)")
 
             else:
                 print(f" [HTTP {r.status_code} Pág {page}] Intento {attempt}: {r.text[:150]}", flush=True)
@@ -462,14 +488,14 @@ def fetch_page_direct(
             print(f" [TIMEOUT/RED Pág {page}] Intento {attempt} ({elapsed:.1f}s): {e}", flush=True)
             time.sleep(2.0)
 
-    return [], was_429
+    raise RuntimeError(f"No se pudo obtener la página {page} tras {max_retries} intentos; 429={was_429}")
 
 def fetch_supplier_direct(
     session: requests.Session,
     supplier_id: int,
     page: int,
     token: str,
-    max_retries: int = 2
+    max_retries: int = 4
 ) -> List[Dict[str, Any]]:
     start_data = (page - 1) * PAGE_SIZE
     payload = {
@@ -488,20 +514,25 @@ def fetch_supplier_direct(
         try:
             r = session.post(DROPI_API_URL, json=payload, headers=headers, timeout=30)
             if r.status_code == 200:
-                time.sleep(3.8)
+                pause_after_success(session)
                 data = r.json()
                 if isinstance(data, dict) and data.get("isSuccess"):
                     return data.get("objects", [])
-                return []
+                raise RuntimeError(f"Respuesta inválida para proveedor {supplier_id}")
             elif r.status_code == 429:
-                print(f" [429 VIP Proveedor {supplier_id}] Pausando 90.0s para resetear ventana...", flush=True)
-                time.sleep(90.0)
+                slow_down(session)
+                if attempt < max_retries:
+                    delay = retry_delay(r, attempt)
+                    print(f" [429 VIP Proveedor {supplier_id}] Esperando {delay:.1f}s antes de reintentar ({attempt}/{max_retries})", flush=True)
+                    time.sleep(delay)
                 continue
+            elif r.status_code in (401, 403):
+                raise RuntimeError(f"Acceso rechazado para proveedor {supplier_id}: HTTP {r.status_code}")
             else:
                 time.sleep(2.0)
-        except Exception:
+        except requests.exceptions.RequestException:
             time.sleep(2.0)
-    return []
+    raise RuntimeError(f"No se pudo obtener proveedor {supplier_id} tras {max_retries} intentos")
 
 def save_items_batch(
     objects: List[Dict[str, Any]],
@@ -631,7 +662,7 @@ def run_shard(
     print(f" - IP Pública Saliente: {public_ip}", flush=True)
     print(f" - Token asignado: {masked_token}", flush=True)
     print(f" - Rango de páginas: {start_page} a {end_page} ({total_pages} páginas | ~{total_pages * PAGE_SIZE:,} productos)", flush=True)
-    print(f" - Marcapasos: Fijo a 6.2s de enfriamiento | Pausa 429: 90s | Circuit Breaker Activo", flush=True)
+    print(f" - Marcapasos: 12s iniciales, adaptativo | Reintentos ante 429", flush=True)
     print(f"=======================================================\n", flush=True)
 
     # FASE 1: Proveedores VIP asignados equitativamente a este Shard (Top 40 estrellas por bodega)
@@ -654,18 +685,8 @@ def run_shard(
     saved_count = vip_count
     pages_done = 0
     start_time = time.time()
-    consecutive_429 = 0
-
     for page in range(start_page, end_page + 1):
-        objects, was_429 = fetch_page_direct(session=session, page=page, token=token)
-
-        if was_429:
-            consecutive_429 += 1
-            if consecutive_429 >= 3:
-                print(f"\n [CIRCUIT BREAKER] 3 rate-limits consecutivos detectados. Finalizando Shard {shard_id + 1} de forma segura con {saved_count:,} productos guardados.\n", flush=True)
-                break
-        else:
-            consecutive_429 = 0
+        objects, _ = fetch_page_direct(session=session, page=page, token=token)
 
         if objects:
             now_iso = time.strftime('%Y-%m-%dT%H:%M:%S')

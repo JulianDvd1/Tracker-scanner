@@ -105,7 +105,7 @@ def restore_previous_catalog():
         print(f" -> No se pudo restaurar catálogo previo (se creará uno nuevo): {e}")
 
 def merge_all_shards():
-    fetch_node2_shards()
+    # wait_worker2.py descarga los artefactos de la ejecución correspondiente.
     restore_previous_catalog()
     init_master_db()
 
