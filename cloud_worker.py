@@ -418,6 +418,19 @@ def slow_down(session):
     print(f" [DROPI] Ritmo reducido: {session.dropi_interval:.1f}s entre solicitudes.", flush=True)
 
 
+def post_with_network_retries(session, payload, headers, label):
+    """Retry temporary network failures without skipping the current page."""
+    for attempt in range(1, 13):
+        try:
+            return session.post(DROPI_API_URL, json=payload, headers=headers, timeout=(15, 60))
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as error:
+            if attempt == 12:
+                raise RuntimeError(f"{label}: fallo de red tras {attempt} intentos") from error
+            delay = min(60, 5 * 2 ** (attempt - 1)) + random.uniform(0, 3)
+            print(f" [RED {label}] Intento {attempt}/12: {type(error).__name__}; reintentando en {delay:.1f}s", flush=True)
+            time.sleep(delay)
+
+
 def fetch_page_direct(
     session: requests.Session,
     page: int,
@@ -445,7 +458,7 @@ def fetch_page_direct(
     for attempt in range(1, max_retries + 1):
         t0 = time.time()
         try:
-            r = session.post(DROPI_API_URL, json=payload, headers=headers, timeout=30)
+            r = post_with_network_retries(session, payload, headers, f"Pág {page}")
             elapsed = time.time() - t0
 
             if r.status_code == 200:
@@ -512,7 +525,7 @@ def fetch_supplier_direct(
     }
     for attempt in range(1, max_retries + 1):
         try:
-            r = session.post(DROPI_API_URL, json=payload, headers=headers, timeout=30)
+            r = post_with_network_retries(session, payload, headers, f"VIP {supplier_id}")
             if r.status_code == 200:
                 pause_after_success(session)
                 data = r.json()
