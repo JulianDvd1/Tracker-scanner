@@ -418,16 +418,38 @@ def slow_down(session):
     print(f" [DROPI] Ritmo reducido: {session.dropi_interval:.1f}s entre solicitudes.", flush=True)
 
 
-def post_with_network_retries(session, payload, headers, label):
+class NetworkExhausted(RuntimeError):
+    pass
+
+
+def scan_pages(session, token, pages):
+    pending = list(pages)
+    for attempts, seconds in [(2, 60), (3, 120), (3, 180)]:
+        failed = []
+        for page in pending:
+            try:
+                objects, _ = fetch_page_direct(session, page, token, network=(attempts, seconds))
+            except NetworkExhausted:
+                failed.append(page)
+                print(f" [RED] Página {page} pendiente", flush=True)
+            else:
+                yield page, objects
+        if not failed:
+            return
+        pending = failed
+    raise RuntimeError(f"Barrido incompleto. Páginas pendientes: {pending}")
+
+
+def post_with_network_retries(session, payload, headers, label, network=(12, 60)):
     """Retry temporary network failures without skipping the current page."""
-    for attempt in range(1, 13):
+    for attempt in range(1, network[0] + 1):
         try:
-            return session.post(DROPI_API_URL, json=payload, headers=headers, timeout=(15, 60))
+            return session.post(DROPI_API_URL, json=payload, headers=headers, timeout=(15, network[1]))
         except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as error:
-            if attempt == 12:
-                raise RuntimeError(f"{label}: fallo de red tras {attempt} intentos") from error
+            if attempt == network[0]:
+                raise NetworkExhausted(f"{label}: fallo de red tras {attempt} intentos") from error
             delay = min(60, 5 * 2 ** (attempt - 1)) + random.uniform(0, 3)
-            print(f" [RED {label}] Intento {attempt}/12: {type(error).__name__}; reintentando en {delay:.1f}s", flush=True)
+            print(f" [RED {label}] Intento {attempt}/{network[0]}: {type(error).__name__}; reintentando en {delay:.1f}s", flush=True)
             time.sleep(delay)
 
 
@@ -435,7 +457,7 @@ def fetch_page_direct(
     session: requests.Session,
     page: int,
     token: str,
-    max_retries: int = 4
+    max_retries: int = 4, network=(12, 60)
 ) -> Tuple[List[Dict[str, Any]], bool]:
     start_data = (page - 1) * PAGE_SIZE
     payload = {
@@ -458,7 +480,7 @@ def fetch_page_direct(
     for attempt in range(1, max_retries + 1):
         t0 = time.time()
         try:
-            r = post_with_network_retries(session, payload, headers, f"Pág {page}")
+            r = post_with_network_retries(session, payload, headers, f"Pág {page}", network)
             elapsed = time.time() - t0
 
             if r.status_code == 200:
@@ -698,8 +720,7 @@ def run_shard(
     saved_count = vip_count
     pages_done = 0
     start_time = time.time()
-    for page in range(start_page, end_page + 1):
-        objects, _ = fetch_page_direct(session=session, page=page, token=token)
+    for page, objects in scan_pages(session, token, range(start_page, end_page + 1)):
 
         if objects:
             now_iso = time.strftime('%Y-%m-%dT%H:%M:%S')
