@@ -410,10 +410,19 @@ def retry_delay(response, attempt):
 
 
 def pause_after_success(session):
-    time.sleep(getattr(session, "dropi_interval", 12.0))
+    interval = getattr(session, "dropi_interval", 12.0)
+    time.sleep(interval)
+    if interval <= 12.0:
+        return
+    session.dropi_successes = vars(session).get("dropi_successes", 0) + 1
+    if session.dropi_successes >= 15:
+        session.dropi_successes = 0
+        session.dropi_interval = max(12.0, round(interval * 0.8, 1))
+        print(f" [DROPI] 15 respuestas correctas, intervalo {interval:.1f}s -> {session.dropi_interval:.1f}s", flush=True)
 
 
 def slow_down(session):
+    session.dropi_successes = 0
     session.dropi_interval = min(120.0, getattr(session, "dropi_interval", 12.0) * 1.5)
     print(f" [DROPI] Ritmo reducido: {session.dropi_interval:.1f}s entre solicitudes.", flush=True)
 
@@ -444,8 +453,12 @@ def post_with_network_retries(session, payload, headers, label, network=(12, 60)
     """Retry temporary network failures without skipping the current page."""
     for attempt in range(1, network[0] + 1):
         try:
-            return session.post(DROPI_API_URL, json=payload, headers=headers, timeout=(15, network[1]))
+            response = session.post(DROPI_API_URL, json=payload, headers=headers, timeout=(15, network[1]))
+            if response.status_code != 200:
+                session.dropi_successes = 0
+            return response
         except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as error:
+            session.dropi_successes = 0
             if attempt == network[0]:
                 raise NetworkExhausted(f"{label}: fallo de red tras {attempt} intentos") from error
             delay = min(60, 5 * 2 ** (attempt - 1)) + random.uniform(0, 3)
@@ -484,8 +497,6 @@ def fetch_page_direct(
             elapsed = time.time() - t0
 
             if r.status_code == 200:
-                # Espaciar solicitudes y reducir el ritmo si Dropi responde 429.
-                pause_after_success(session)
 
                 try:
                     data = r.json()
@@ -494,6 +505,7 @@ def fetch_page_direct(
                     raise RuntimeError(f"JSON inválido en página {page}") from je
 
                 if isinstance(data, dict) and data.get("isSuccess"):
+                    pause_after_success(session)
                     objs = data.get("objects", [])
                     return objs, False
                 else:
@@ -549,9 +561,9 @@ def fetch_supplier_direct(
         try:
             r = post_with_network_retries(session, payload, headers, f"VIP {supplier_id}")
             if r.status_code == 200:
-                pause_after_success(session)
                 data = r.json()
                 if isinstance(data, dict) and data.get("isSuccess"):
+                    pause_after_success(session)
                     return data.get("objects", [])
                 raise RuntimeError(f"Respuesta inválida para proveedor {supplier_id}")
             elif r.status_code == 429:
