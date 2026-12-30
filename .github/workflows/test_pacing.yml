@@ -20,6 +20,7 @@ jobs:
       - run: python -m unittest test_worker_pace test_worker_retries
       - name: Intercambiar señales simuladas
         env:
+          PYTHONPATH: ${{ github.workspace }}
           SCAN_ID: test-${{ inputs.probe }}
           PACE_TOKEN: ${{ github.token }}
         shell: python
