@@ -5,6 +5,8 @@ import json
 import sqlite3
 import random
 import argparse
+import atexit
+from dropi_pace import Pace
 from typing import List, Dict, Any, Optional, Tuple
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone
@@ -409,21 +411,25 @@ def retry_delay(response, attempt):
     return max(90.0 * (2 ** (attempt - 1)), delay) + random.uniform(0, 5)
 
 
-def pause_after_success(session):
-    interval = getattr(session, "dropi_interval", 12.0)
-    time.sleep(interval)
-    if interval <= 12.0:
+def pause_after_success(session, vip=False):
+    interval = getattr(session, "dropi_interval", 16.0)
+    pace = vars(session).get("pace")
+    minimum = 24 if vip else 16
+    if pace and time.time() < pace.degraded_until:
+        minimum = 32
+    time.sleep(max(minimum, interval) + random.uniform(0, 4))
+    if interval <= 16.0:
         return
     session.dropi_successes = vars(session).get("dropi_successes", 0) + 1
     if session.dropi_successes >= 15:
         session.dropi_successes = 0
-        session.dropi_interval = max(12.0, round(interval * 0.8, 1))
+        session.dropi_interval = max(16.0, round(interval * 0.8, 1))
         print(f" [DROPI] 15 respuestas correctas, intervalo {interval:.1f}s -> {session.dropi_interval:.1f}s", flush=True)
 
 
 def slow_down(session):
     session.dropi_successes = 0
-    session.dropi_interval = min(120.0, getattr(session, "dropi_interval", 12.0) * 1.5)
+    session.dropi_interval = min(120.0, getattr(session, "dropi_interval", 16.0) * 1.5)
     print(f" [DROPI] Ritmo reducido: {session.dropi_interval:.1f}s entre solicitudes.", flush=True)
 
 
@@ -453,12 +459,19 @@ def post_with_network_retries(session, payload, headers, label, network=(12, 60)
     """Retry temporary network failures without skipping the current page."""
     for attempt in range(1, network[0] + 1):
         try:
+            pace = vars(session).get("pace")
+            if pace:
+                pace.before()
             response = session.post(DROPI_API_URL, json=payload, headers=headers, timeout=(15, network[1]))
+            if pace and response.status_code == 429:
+                pace.limit("supplier_id" in payload)
             if response.status_code != 200:
                 session.dropi_successes = 0
             return response
         except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as error:
             session.dropi_successes = 0
+            if pace:
+                pace.network += 1
             if attempt == network[0]:
                 raise NetworkExhausted(f"{label}: fallo de red tras {attempt} intentos") from error
             delay = min(60, 5 * 2 ** (attempt - 1)) + random.uniform(0, 3)
@@ -489,6 +502,7 @@ def fetch_page_direct(
         "User-Agent": random.choice(USER_AGENTS)
     }
 
+    r = None
     was_429 = False
     for attempt in range(1, max_retries + 1):
         t0 = time.time()
@@ -516,10 +530,10 @@ def fetch_page_direct(
             elif r.status_code == 429:
                 was_429 = True
                 slow_down(session)
+                delay = retry_delay(r, attempt)
                 if attempt < max_retries:
-                    delay = retry_delay(r, attempt)
                     print(f" [429 Pág {page}] Esperando {delay:.1f}s antes de reintentar ({attempt}/{max_retries})", flush=True)
-                    time.sleep(delay)
+                time.sleep(delay)
                 continue
 
             elif r.status_code == 401:
@@ -535,6 +549,8 @@ def fetch_page_direct(
             print(f" [TIMEOUT/RED Pág {page}] Intento {attempt} ({elapsed:.1f}s): {e}", flush=True)
             time.sleep(2.0)
 
+    if r is not None and r.status_code in (429, 500, 502, 503, 504):
+        raise NetworkExhausted(f"HTTP {r.status_code}: {page}")
     raise RuntimeError(f"No se pudo obtener la página {page} tras {max_retries} intentos; 429={was_429}")
 
 def fetch_supplier_direct(
@@ -563,15 +579,15 @@ def fetch_supplier_direct(
             if r.status_code == 200:
                 data = r.json()
                 if isinstance(data, dict) and data.get("isSuccess"):
-                    pause_after_success(session)
+                    pause_after_success(session, vip=True)
                     return data.get("objects", [])
                 raise RuntimeError(f"Respuesta inválida para proveedor {supplier_id}")
             elif r.status_code == 429:
                 slow_down(session)
+                delay = retry_delay(r, attempt)
                 if attempt < max_retries:
-                    delay = retry_delay(r, attempt)
                     print(f" [429 VIP Proveedor {supplier_id}] Esperando {delay:.1f}s antes de reintentar ({attempt}/{max_retries})", flush=True)
-                    time.sleep(delay)
+                time.sleep(delay)
                 continue
             elif r.status_code in (401, 403):
                 raise RuntimeError(f"Acceso rechazado para proveedor {supplier_id}: HTTP {r.status_code}")
@@ -694,9 +710,11 @@ def run_shard(
     conn = sqlite3.connect(db_name)
     cursor = conn.cursor()
     session = create_http_session()
+    session.pace = Pace(shard_id)
+    atexit.register(session.pace.summary)
+    time.sleep(15 * shard_id)
 
     total_pages = end_page - start_page + 1
-    masked_token = token[:6] + "..." + token[-4:] if len(token) > 10 else "***"
 
     try:
         public_ip = session.get("https://api.ipify.org", timeout=5).text.strip()
@@ -707,9 +725,8 @@ def run_shard(
     print(f" ESCÁNER DROPI DIRECTO - SHARD {shard_id + 1}/{total_shards}", flush=True)
     print(f" - Destino BD: {db_name}", flush=True)
     print(f" - IP Pública Saliente: {public_ip}", flush=True)
-    print(f" - Token asignado: {masked_token}", flush=True)
     print(f" - Rango de páginas: {start_page} a {end_page} ({total_pages} páginas | ~{total_pages * PAGE_SIZE:,} productos)", flush=True)
-    print(f" - Marcapasos: 12s iniciales, adaptativo | Reintentos ante 429", flush=True)
+    print(f" - Marcapasos: 16-20s iniciales, VIP 24-28s, adaptativo | Reintentos ante 429", flush=True)
     print(f"=======================================================\n", flush=True)
 
     # FASE 1: Proveedores VIP asignados equitativamente a este Shard (Top 40 estrellas por bodega)

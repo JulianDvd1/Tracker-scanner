@@ -198,6 +198,20 @@ def trigger_scanner(token: str = Query(..., description="Token de seguridad para
             "Accept": "application/vnd.github.v3+json",
             "User-Agent": "DropiSpy-Cloud-Trigger/1.0"
         }
+        # El cron externo puede llegar mientras el barrido anterior sigue activo.
+        history = requests.get(GITHUB_WORKFLOW_URL.removesuffix("/dispatches") + "/runs",
+                               headers=headers, params={"per_page": 10}, timeout=10)
+        history.raise_for_status()
+        runs = history.json()["workflow_runs"]
+        if any(run["status"] != "completed" for run in runs):
+            return {"status": "skipped", "message": "Ya hay un barrido activo o en cola."}
+        if runs and runs[0]["conclusion"] == "success":
+            last = runs[0]
+            end = datetime.datetime.fromisoformat(last["updated_at"].replace("Z", "+00:00"))
+            start = datetime.datetime.fromisoformat(last["run_started_at"].replace("Z", "+00:00"))
+            rest = min(1800, max(300, (end - start).total_seconds() * 0.1))
+            if (datetime.datetime.now(datetime.timezone.utc) - end).total_seconds() < rest:
+                return {"status": "skipped", "message": "Descanso entre barridos."}
         data = {
             "ref": "main",
             "inputs": {

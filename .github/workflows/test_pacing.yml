@@ -1,0 +1,41 @@
+name: Verificar coordinación sin consultar Dropi
+on:
+  workflow_dispatch:
+    inputs:
+      probe:
+        description: Identificador de prueba común a ambos repositorios
+        required: true
+permissions:
+  contents: read
+  checks: write
+jobs:
+  exchange:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: python -m pip install requests python-dotenv
+      - run: python -m unittest test_worker_pace test_worker_retries
+      - name: Intercambiar señales simuladas
+        env:
+          SCAN_ID: test-${{ inputs.probe }}
+          PACE_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import os, time
+          from dropi_pace import Pace
+          shard = 4 if os.environ["GITHUB_REPOSITORY"].endswith("-worker2") else 0
+          pace = Pace(shard)
+          pace.limit(True)
+          pace.limit(False)
+          assert pace.check_id and not pace.degraded_until
+          for _ in range(18):
+              pace.poll()
+              if len(pace.events.get(4-shard, [])) == 2:
+                  print("Intercambio confirmado")
+                  break
+              time.sleep(6)
+          else:
+              raise RuntimeError("Sin respuesta del otro nodo")

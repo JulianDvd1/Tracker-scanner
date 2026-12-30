@@ -21,8 +21,10 @@ def api_get(url, **kwargs):
     for attempt in range(1, 7):
         try:
             response = session.get(url, timeout=60, **kwargs)
+            if response.status_code not in (429, 500, 502, 503, 504):
+                response.raise_for_status()
+                return response
             response.raise_for_status()
-            return response
         except (requests.exceptions.ConnectionError, requests.exceptions.Timeout, requests.exceptions.HTTPError) as error:
             if isinstance(error, requests.exceptions.HTTPError) and error.response is not None and error.response.status_code not in (429, 500, 502, 503, 504):
                 raise
@@ -34,7 +36,7 @@ def api_get(url, **kwargs):
 
 
 def main():
-    deadline = time.monotonic() + 5 * 60 * 60
+    deadline = time.monotonic() + 350 * 60
     run = None
     while time.monotonic() < deadline:
         if run is None:

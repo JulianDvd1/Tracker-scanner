@@ -36,7 +36,10 @@ jobs:
   scan_shards:
     name: Shard ${{ matrix.shard }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 330
+    permissions:
+      contents: read
+      checks: write
+    timeout-minutes: 345
     strategy:
       fail-fast: false
       matrix:
@@ -72,6 +75,8 @@ jobs:
           DROPI_TOKEN_3: ${{ secrets.DROPI_TOKEN_3 }}
           DROPI_TOKEN_4: ${{ secrets.DROPI_TOKEN_4 }}
           DROPI_TOKEN: ${{ secrets.DROPI_TOKEN_1 || secrets.DROPI_TOKEN }}
+          SCAN_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+          PACE_TOKEN: ${{ github.token }}
           PYTHONUNBUFFERED: "1"
           PAGES: ${{ inputs.pages || '1730' }}
         run: |
